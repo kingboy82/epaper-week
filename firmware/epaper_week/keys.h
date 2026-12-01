@@ -92,10 +92,21 @@ static int keysScan() {
 // 否则"按住 5 秒退出信息页"这一下，会连同后面 2 分钟取数一起被算成按住 30 秒，误进配网。
 static void keysReArm() {
   for (int i = 0; i < KEY_COUNT; i++) {
-    g_btn[i].tDown = millis();
-    g_btn[i].cnt = 0;
-    g_btn[i].infoDone = false;
-    g_btn[i].portalDone = false;
+    BtnState &b = g_btn[i];
+    bool raw = (digitalRead(KEY_PINS[i]) == LOW);  // 先同步真实电平，清掉阻塞期间的陈旧状态
+    b.cnt = 0;
+    if (raw) {
+      // 仍按着：保留按下时刻，长按继续累计。
+      // 否则"按住 5 秒进信息页"触发的 20 秒刷屏会把计时清零，
+      // 用户按到 30 秒松手时永远进不了配网（实测踩到）。
+      b.stable = 1;
+    } else {
+      b.stable = 0;
+      b.armed = true;
+      b.tDown = millis();
+      b.infoDone = false;
+      b.portalDone = false;
+    }
   }
 }
 
