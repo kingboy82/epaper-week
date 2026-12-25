@@ -21,7 +21,7 @@ struct RawEvent {
   bool cancelled;
 };
 
-static const int MAX_RAW_EVENTS = 72;
+static const int MAX_RAW_EVENTS = 160;
 
 // "20261109T093000" / "20261109T013000Z" / "20261109"（可带参数段）
 static bool parseIcsDateTime(const String &value, bool &allDay, int16_t &y, int16_t &mo,

@@ -202,24 +202,25 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
   // start 给未来日期一律 0 条）。所以"看下周"不能从下周一开始查，
   // 必须从今天往前一天起算，本地再按目标周筛选。
   char startUtc[48], endUtc[48];
-  // 起点 = 所看那一周的周一往前 8 天。
-  // 实测服务器只按 DTSTART >= start 过滤、没有上限，起点越晚丢得越多：
-  // 本周日（11/22）用"今天-3"(11/19) 查询，周一~周三的日程全部消失。
-  // 取"周一-8"既一定落在过去（下周视图也不会变成未来起点），又能覆盖整周。
-  int sy = days[0].y, sm = days[0].mo, sd = days[0].d;
-  for (int i = 0; i < 8; i++) {
-    static const uint8_t dimB[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    sd--;
-    if (sd < 1) {
-      sm--;
-      if (sm < 1) {
-        sm = 12;
-        sy--;
-      }
-      sd = dimB[(sm - 1) % 12];
-      if (sm == 2 && ((sy % 4 == 0 && sy % 100 != 0) || sy % 400 == 0)) sd = 29;
-    }
+  // 起点 = 本周一的前一天。更早（如 -8 天）会让服务器返回大量其他周的条目，
+  // 超过取回上限后反而把本周日程截断（12/25 实测：-8 天返回 51 条，漏了 7 条本周会议）。
+  // 取本周一前一天：一定在过去（不会触发"起点在未来返回 0 条"），也覆盖本周与下周。
+  time_t now = time(nullptr);
+  time_t st;
+  if (now > 1700000000) {
+    struct tm nt;
+    gmtime_r(&now, &nt);  // 系统时钟存的就是本地时间
+    int wd = (nt.tm_wday + 6) % 7;
+    st = now - (time_t)wd * 86400 - 86400;  // 周一 00:00 再退一天
+  } else {
+    st = now;  // 没对时就退化，交给上层失败重试
   }
+  struct tm s;
+  gmtime_r(&st, &s);
+  snprintf(startUtc, sizeof(startUtc), "%04d%02d%02dT000000Z", s.tm_year + 1900, s.tm_mon + 1,
+           s.tm_mday);
+  int sy = s.tm_year + 1900, sm = s.tm_mon + 1, sd = s.tm_mday;
+
   int ey = days[6].y, em = days[6].mo, ed = days[6].d;
   for (int i = 0; i < 8; i++) {
     static const uint8_t dims[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -273,7 +274,7 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
   int skipped = 0;
   int getHref = 0, getFail = 0, noVevent = 0, noSummary = 0;
 
-  for (int i = 0; i < nHref && icsFetched < 24; i++) {
+  for (int i = 0; i < nHref && icsFetched < 64; i++) {
     if (!fetchBudgetLeft()) {
       Serial.println("[cal] 超出时间预算，提前结束");
       break;
@@ -298,13 +299,13 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
       continue;
     }
 
-    String icsHrefs[20];
+    String icsHrefs[48];
     int nIcs = 0;
-    collectHrefs(rep, icsHrefs, 20, &nIcs);
+    collectHrefs(rep, icsHrefs, 48, &nIcs);
 
-    String targets[20];
+    String targets[48];
     int nTargets = 0;
-    for (int j = 0; j < nIcs && nTargets < 20; j++) {
+    for (int j = 0; j < nIcs && nTargets < 48; j++) {
       if (icsHrefs[j].endsWith("/")) {
         skipped++;
         continue;
@@ -314,7 +315,7 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
     if (nTargets == 0) continue;
 
     // 企微 CalDAV 的 multiget 一律 403（偶尔 -1），白白多一次大 POST，直接省掉
-    for (int j = 0; j < nTargets && icsFetched < 24; j++) {
+    for (int j = 0; j < nTargets && icsFetched < 64; j++) {
       if (!fetchBudgetLeft()) break;
       String icsUrl =
           targets[j].startsWith("http") ? targets[j] : String(CALDAV_HOST) + targets[j];
