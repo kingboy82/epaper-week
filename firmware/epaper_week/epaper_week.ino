@@ -1043,7 +1043,12 @@ static bool buildDirectWeek(WeekData &w, uint8_t weekOff) {
     const char *host = g_cfg.wxhost[0] ? g_cfg.wxhost : "devapi.qweather.com";
     wx = fetchWeatherQWeather(host, g_cfg.wxkey, g_cfg.lat, g_cfg.lon, days, w);
   } else {
-    wx = fetchWeatherDirect(g_cfg.lat, g_cfg.lon, days, w);
+    // 只拉当前视图需要的天数：看本周=周一到周日 7 天；看下周=今天到下周日的天数
+    uint8_t wxPast = (weekOff == 0) ? (uint8_t)wd : 0;
+    uint8_t wxFcst = (weekOff == 0) ? (uint8_t)(7 - wd) : (uint8_t)(14 - wd);
+    Serial.printf("[wx] 请求范围 past=%u forecast=%u（%s）\n", (unsigned)wxPast,
+                  (unsigned)wxFcst, weekOff ? "下周" : "本周");
+    wx = fetchWeatherDirect(g_cfg.lat, g_cfg.lon, days, w, wxPast, wxFcst);
   }
   if (wx) {
     if (!wxFresh) {

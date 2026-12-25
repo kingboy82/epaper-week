@@ -47,12 +47,17 @@ static const char *wmoToText(int code) {
 }
 
 // ---------------------------------------------------------------- 天气
-static bool fetchWeatherDirect(float lat, float lon, const DayDate days[7], WeekData &w) {
+// pastDays/forecastDays 由调用方按当前视图算好：
+//  - 本周：past_days=今天是周几、forecast_days=7-周几 → 恰好周一到周日 7 天
+//  - 下周：past_days=0、forecast_days=14-周几 → 今天到下周日的天数
+// 这样看本周时不会把下周的天气预报也拉回来解析、占内存。
+static bool fetchWeatherDirect(float lat, float lon, const DayDate days[7], WeekData &w,
+                               uint8_t pastDays, uint8_t forecastDays) {
   String url = String("https://api.open-meteo.com/v1/forecast?latitude=") + String(lat, 4) +
                "&longitude=" + String(lon, 4) +
                "&daily=weather_code,temperature_2m_max,temperature_2m_min"
-               // 15 天才能覆盖"下周"视图（8 天只到今天+7）
-               "&timezone=Asia%2FShanghai&forecast_days=15&past_days=7";
+               "&timezone=Asia%2FShanghai&forecast_days=" + String((int)forecastDays) +
+               "&past_days=" + String((int)pastDays);
 
   String body;
   int code = 0;
@@ -197,43 +202,51 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
                                 uint8_t *maskOut) {
   if (!email[0] || !pass[0]) return false;
 
-  // 查询区间：企微 CalDAV 只认开始时间——开始时间在今天或更早才返回数据，
-  // 结束时间基本被忽略（实测 start=11/18 时 end 给 1 天还是 15 天都返回同样的 7 条；
-  // start 给未来日期一律 0 条）。所以"看下周"不能从下周一开始查，
-  // 必须从今天往前一天起算，本地再按目标周筛选。
+  // 查询区间：只覆盖"当前所看的那一周"（周一前一天 ~ 周日+1 天）。
+  // 之前 end 固定往后 +8 天是为了顺带预取下一周，导致看本周时也把下周条目拉回来；
+  // 现在按视图取：看下周时由 3 号键切换后重新拉取，不提前下载。
+  // 约束：实测服务器只看开始时间（end 基本被忽略），且 start 落在未来会返回 0 条。
+  // 所以看下周时，若"下周一前一天"还在未来，就把起点收回到今天（今天之后的条目照样返回）。
   char startUtc[48], endUtc[48];
-  // 起点 = 本周一的前一天。更早（如 -8 天）会让服务器返回大量其他周的条目，
-  // 超过取回上限后反而把本周日程截断（12/25 实测：-8 天返回 51 条，漏了 7 条本周会议）。
-  // 取本周一前一天：一定在过去（不会触发"起点在未来返回 0 条"），也覆盖本周与下周。
   time_t now = time(nullptr);
-  time_t st;
+  int ty = 0, tm_ = 0, td = 0;
   if (now > 1700000000) {
     struct tm nt;
     gmtime_r(&now, &nt);  // 系统时钟存的就是本地时间
-    int wd = (nt.tm_wday + 6) % 7;
-    st = now - (time_t)wd * 86400 - 86400;  // 周一 00:00 再退一天
-  } else {
-    st = now;  // 没对时就退化，交给上层失败重试
+    ty = nt.tm_year + 1900;
+    tm_ = nt.tm_mon + 1;
+    td = nt.tm_mday;
   }
-  struct tm s;
-  gmtime_r(&st, &s);
-  snprintf(startUtc, sizeof(startUtc), "%04d%02d%02dT000000Z", s.tm_year + 1900, s.tm_mon + 1,
-           s.tm_mday);
-  int sy = s.tm_year + 1900, sm = s.tm_mon + 1, sd = s.tm_mday;
-
-  int ey = days[6].y, em = days[6].mo, ed = days[6].d;
-  for (int i = 0; i < 8; i++) {
-    static const uint8_t dims[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    int lim = dims[(em - 1) % 12];
-    if (em == 2 && ((ey % 4 == 0 && ey % 100 != 0) || ey % 400 == 0)) lim = 29;
-    ed++;
-    if (ed > lim) {
-      ed = 1;
-      em++;
-      if (em > 12) {
-        em = 1;
-        ey++;
-      }
+  static const uint8_t dims[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  auto lastDay = [](int y, int m) -> int {
+    int lim = dims[(m - 1) % 12];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) lim = 29;
+    return lim;
+  };
+  // 起点 = 所看周周一的前一天
+  int sy = days[0].y, sm = days[0].mo, sd = days[0].d - 1;
+  if (sd < 1) {
+    sm--;
+    if (sm < 1) {
+      sm = 12;
+      sy--;
+    }
+    sd = lastDay(sy, sm);
+  }
+  // 起点不能落在未来（服务器会返回 0 条）——看下周时退到今天
+  if (ty && (sy > ty || (sy == ty && (sm > tm_ || (sm == tm_ && sd > td))))) {
+    sy = ty;
+    sm = tm_;
+    sd = td;
+  }
+  // 终点 = 所看周周日 + 1 天（只多留一天给时区边界，不再往后 +8 天预取下一周）
+  int ey = days[6].y, em = days[6].mo, ed = days[6].d + 1;
+  if (ed > lastDay(ey, em)) {
+    ed = 1;
+    em++;
+    if (em > 12) {
+      em = 1;
+      ey++;
     }
   }
   snprintf(startUtc, sizeof(startUtc), "%04d%02d%02dT000000Z", sy, sm, sd);
@@ -262,7 +275,18 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
 
   IcsParser &parser = g_ics;
   parser.reset();
+  // 只保留落在所看这一周的事件；下周条目在看本周时直接丢弃，不占数组也不进缓存
+  {
+    int16_t wy[7], wmo[7], wd_[7];
+    for (int i = 0; i < 7; i++) {
+      wy[i] = days[i].y;
+      wmo[i] = days[i].mo;
+      wd_[i] = days[i].d;
+    }
+    parser.setWindow(wy, wmo, wd_, 7);
+  }
   int icsFetched = 0;
+  int reportOk = 0;
   // 原本想按"上次有日程的日历"跳过空日历省握手，但 PROPFIND 返回的 href 顺序
   // 不保证稳定，索引位图会指向别的日历，直接把日程跳没了（实测 events 6→0）。
   // 稳妥起见永远全量扫描。
@@ -290,6 +314,7 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
     int rc = davRequest(email, pass, calUrl, "REPORT", buildQuery(startUtc, endUtc), &rep);
     Serial.printf("[cal] report=%d (%u bytes)\n", rc, (unsigned)rep.length());
     if (rc <= 0) continue;
+    reportOk++;
 
     String inlineData;
     if (extractCalendarData(rep, &inlineData)) {
@@ -347,9 +372,9 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
   if (!fullScan) newMask |= (maskIn & 0xFF);  // 增量模式保留旧标记
   if (maskOut) *maskOut = newMask;
   Serial.printf("[cal] events=%u ics=%d scan=%d skippedColl=%d href=%d fail=%d noVEVENT=%d "
-                "noSUMMARY=%d\n",
+                "noSUMMARY=%d reportOk=%d\n",
                 parser.count, icsFetched, scanned, skipped, getHref, getFail, noVevent,
-                noSummary);
+                noSummary, reportOk);
 
   for (int i = 0; i < 7; i++) {
     DayInfo &d = w.days[i];
@@ -411,7 +436,9 @@ static bool fetchCalendarDirect(const char *email, const char *pass, const DayDa
       Serial.printf(" %s %s |", w.days[i].ev[j].t, w.days[i].ev[j].n);
     Serial.println();
   }
-  return parser.count > 0;
+  // 成功判据：解析到本周事件，或服务器正常应答且没有取回失败（这一周确实是空的）。
+  // 不能只看 parser.count：过滤掉其他周的条目后，空周会让 count=0 被误判成失败。
+  return parser.count > 0 || (reportOk > 0 && getFail == 0);
 }
 
 

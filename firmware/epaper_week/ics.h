@@ -21,7 +21,9 @@ struct RawEvent {
   bool cancelled;
 };
 
-static const int MAX_RAW_EVENTS = 160;
+// 解析前会按"所看那一周"过滤，只保留真正落在这一周的事件，
+// 所以 64 个槽位足够（之前 160 是为了一次性装下两周+更远的条目）。
+static const int MAX_RAW_EVENTS = 64;
 
 // "20261109T093000" / "20261109T013000Z" / "20261109"（可带参数段）
 static bool parseIcsDateTime(const String &value, bool &allDay, int16_t &y, int16_t &mo,
@@ -72,6 +74,20 @@ class IcsParser {
   RawEvent ev[MAX_RAW_EVENTS];
   uint8_t count = 0;
 
+  // 只保留落在这些日期里的事件（最多 7 天 = 当前显示的那一周）。
+  // 其他周的条目在 commit 时直接丢弃，不占数组槽位。
+  int16_t winY[7], winMo[7], winD[7];
+  uint8_t winN = 0;
+
+  void setWindow(const int16_t *y, const int16_t *mo, const int16_t *d, uint8_t n) {
+    winN = n > 7 ? 7 : n;
+    for (uint8_t i = 0; i < winN; i++) {
+      winY[i] = y[i];
+      winMo[i] = mo[i];
+      winD[i] = d[i];
+    }
+  }
+  void clearWindow() { winN = 0; }
   void reset() { count = 0; }
 
   // 把一段 VCALENDAR 里的事件并入缓冲区，超出上限就丢弃（周视图也就显示几条）
@@ -272,6 +288,16 @@ class IcsParser {
   }
 
   void commit(const RawEvent &e) {
+    if (winN) {
+      bool hit = false;
+      for (uint8_t i = 0; i < winN; i++) {
+        if (occursOn(e, winY[i], winMo[i], winD[i])) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) return;  // 不在当前所看这一周：直接丢弃，不占空间
+    }
     if (count >= MAX_RAW_EVENTS) return;
     ev[count++] = e;
   }
